@@ -941,8 +941,15 @@ dtb-$(CONFIG_ARCH_IMXRT) += imxrt1050-evk.dtb \
 	imxrt1170-evk.dtb \
 
 dtb-$(CONFIG_TARGET_RZG2L) += \
-	r9a07g044l2-smarc.dts
-
+	r9a07g044l2-smarc.dtb \
+	rzg2l-sbc.dtb \
+	rzv2h-evk-ver1.dtb \
+	smarc-rzg2l.dtb \
+	smarc-rzv2l.dtb \
+	rzv2h-rdk-ver1.dtb \
+	imdt-v2h-sbc.dtb \
+	rs-g2l100.dtb
+	
 ifdef CONFIG_RCAR_64
 DTC_FLAGS += -R 4 -p 0x1000
 endif

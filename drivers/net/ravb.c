@@ -35,6 +35,8 @@
 #define RAVB_REG_RIC0		0x360
 #define RAVB_REG_RIC1		0x368
 #define RAVB_REG_RIC2		0x370
+#define RAVB_REG_RIC3		0x388
+#define RAVB_REG_RTC		0x0B4
 #define RAVB_REG_TIC		0x378
 #define RAVB_REG_ECMR		0x500
 #define RAVB_REG_RFLR		0x508
@@ -63,13 +65,21 @@
 #define PIR_MMD			BIT(1)
 #define PIR_MDC			BIT(0)
 
+/* TOE Registers */
+#define CSR0			0x800
+#define CSR0_RPE		0x00000020
+#define CSR0_TPE		0x00000010
+
 #define ECMR_TRCCM		BIT(26)
+#define ECMR_RCPT		BIT(25)
 #define ECMR_RZPF		BIT(20)
 #define ECMR_PFR		BIT(18)
 #define ECMR_RXF		BIT(17)
+#define ECMR_TXF		BIT(16)
 #define ECMR_RE			BIT(6)
 #define ECMR_TE			BIT(5)
 #define ECMR_DM			BIT(1)
+#define ECMR_PRM		BIT(0)
 #define ECMR_CHG_DM		(ECMR_TRCCM | ECMR_RZPF | ECMR_PFR | ECMR_RXF)
 
 /* DMA Descriptors */
@@ -106,7 +116,7 @@
 	 RAVB_RX_DESC_MSC_RTSF | RAVB_RX_DESC_MSC_CEEF)
 
 #define RAVB_TX_TIMEOUT_MS		1000
-
+#define RAVB_RCV_BUFF_MAX		8192
 struct ravb_desc {
 	u32	ctrl;
 	u32	dptr;
@@ -129,7 +139,10 @@ struct ravb_priv {
 	struct phy_device	*phydev;
 	struct mii_dev		*bus;
 	void __iomem		*iobase;
+	void __iomem            *mdiobase;
 	struct clk_bulk		clks;
+	struct clk		clk;
+	struct gpio_desc	reset_gpio;
 };
 
 static inline void ravb_flush_dcache(u32 addr, u32 len)
@@ -310,6 +323,13 @@ static int ravb_phy_config(struct udevice *dev)
 	struct phy_device *phydev;
 	int reg;
 
+	if (dm_gpio_is_valid(&eth->reset_gpio)) {
+		dm_gpio_set_value(&eth->reset_gpio, 1);
+		mdelay(20);
+		dm_gpio_set_value(&eth->reset_gpio, 0);
+		mdelay(1);
+	}
+
 	phydev = phy_connect(eth->bus, -1, dev, pdata->phy_interface);
 	if (!phydev)
 		return -ENODEV;
@@ -351,11 +371,27 @@ static int ravb_write_hwaddr(struct udevice *dev)
 /* E-MAC init function */
 static int ravb_mac_init(struct ravb_priv *eth)
 {
+#if defined(CONFIG_R9A07G044L) || defined(CONFIG_R9A07G044C) || defined(CONFIG_R9A07G054L) || defined(CONFIG_R9A07Gx) || defined(CONFIG_R9A07G043U) || defined(CONFIG_RZF_DEV)
+	struct phy_device *phy = eth->phydev;
+	u32 ecmr;
+
+	ecmr = readl(eth->iobase + RAVB_REG_ECMR);
+
+	ecmr |= ECMR_RZPF | ((phy->duplex) ? ECMR_DM : 0) |
+		ECMR_TE | ECMR_RE | ECMR_RCPT |
+		ECMR_TXF | ECMR_RXF | ECMR_PRM;
+
+	writel(ecmr, eth->iobase + RAVB_REG_ECMR);
+
+	/* Recv frame limit set register */
+	writel(RAVB_RCV_BUFF_MAX + ETH_FCS_LEN, eth->iobase + RAVB_REG_RFLR);
+#else
 	/* Disable MAC Interrupt */
 	writel(0, eth->iobase + RAVB_REG_ECSIPR);
 
 	/* Recv frame limit set register */
 	writel(RFLR_RFL_MIN, eth->iobase + RAVB_REG_RFLR);
+#endif
 
 	return 0;
 }
@@ -379,10 +415,26 @@ static int ravb_dmac_init(struct udevice *dev)
 	writel(0, eth->iobase + RAVB_REG_RIC0);
 	writel(0, eth->iobase + RAVB_REG_RIC1);
 	writel(0, eth->iobase + RAVB_REG_RIC2);
+#if defined(CONFIG_R9A07G044L) || defined(CONFIG_R9A07G044C) || defined(CONFIG_R9A07G054L) || defined(CONFIG_R9A07Gx) || defined(CONFIG_R9A07G043U) || defined(CONFIG_RZF_DEV)
+	writel(0, eth->iobase + RAVB_REG_RIC3);
+#endif
 	writel(0, eth->iobase + RAVB_REG_TIC);
 
 	/* Set little endian */
 	clrbits_le32(eth->iobase + RAVB_REG_CCC, CCC_BOC);
+
+#if defined(CONFIG_R9A07G044L) || defined(CONFIG_R9A07G044C) || defined(CONFIG_R9A07G054L) || defined(CONFIG_R9A07Gx) || defined(CONFIG_R9A07G043U) || defined(CONFIG_RZF_DEV)
+	/* AVB rx set */
+	writel(0x60000000, eth->iobase + RAVB_REG_RCR);
+
+	/* Set Max Frame Length (RTC) */
+	writel(0x7ffc0000 | RAVB_RCV_BUFF_MAX, eth->iobase + RAVB_REG_RTC);
+
+	/* FIFO size set */
+	writel(0x00222200, eth->iobase + RAVB_REG_TGC);
+
+	writel(0, eth->iobase + RAVB_REG_TCCR);
+#else
 
 	/* AVB rx set */
 	writel(0x18000001, eth->iobase + RAVB_REG_RCR);
@@ -422,6 +474,7 @@ static int ravb_dmac_init(struct udevice *dev)
 	}
 
 	writel(mode, eth->iobase + RAVB_REG_APSR);
+#endif
 
 	return 0;
 }
@@ -430,7 +483,9 @@ static int ravb_config(struct udevice *dev)
 {
 	struct ravb_priv *eth = dev_get_priv(dev);
 	struct phy_device *phy = eth->phydev;
+#if !(defined(CONFIG_R9A07G044L) || defined(CONFIG_R9A07G044C) || defined(CONFIG_R9A07G054L) || defined(CONFIG_R9A07Gx) || defined(CONFIG_R9A07G043U) || defined(CONFIG_RZF_DEV))
 	u32 mask = ECMR_CHG_DM | ECMR_RE | ECMR_TE;
+#endif
 	int ret;
 
 	/* Configure AVB-DMAC register */
@@ -440,11 +495,24 @@ static int ravb_config(struct udevice *dev)
 	ravb_mac_init(eth);
 	ravb_write_hwaddr(dev);
 
+#if defined(CONFIG_R9A07G044L) || defined(CONFIG_R9A07G044C) || defined(CONFIG_R9A07G054L) || defined(CONFIG_R9A07Gx) || defined(CONFIG_R9A07G043U) || defined(CONFIG_RZF_DEV)
+	/* Configure TOE registers */
+	writel(CSR0_TPE | CSR0_RPE, eth->iobase + CSR0);
+#endif
+
 	ret = phy_startup(phy);
 	if (ret)
 		return ret;
 
 	/* Set the transfer speed */
+#if defined(CONFIG_R9A07G044L) || defined(CONFIG_R9A07G044C) || defined(CONFIG_R9A07G054L) || defined(CONFIG_R9A07Gx) || defined(CONFIG_R9A07G043U) || defined(CONFIG_RZF_DEV)
+	if (phy->speed == 10)
+		writel(0, eth->iobase + RAVB_REG_GECMR);
+	else if (phy->speed == 100)
+		writel(0x10, eth->iobase + RAVB_REG_GECMR);
+	else if (phy->speed == 1000)
+		writel(0x20, eth->iobase + RAVB_REG_GECMR);
+#else
 	if (phy->speed == 100)
 		writel(0, eth->iobase + RAVB_REG_GECMR);
 	else if (phy->speed == 1000)
@@ -456,6 +524,7 @@ static int ravb_config(struct udevice *dev)
 
 	writel(mask, eth->iobase + RAVB_REG_ECMR);
 
+#endif
 	return 0;
 }
 
@@ -494,16 +563,54 @@ static int ravb_probe(struct udevice *dev)
 {
 	struct eth_pdata *pdata = dev_get_plat(dev);
 	struct ravb_priv *eth = dev_get_priv(dev);
+#if !(defined(CONFIG_RZ_V2M))
+	struct ofnode_phandle_args phandle_args;
+#endif
 	struct mii_dev *mdiodev;
 	void __iomem *iobase;
+	u32 alt_mdiobase, phy_index;
 	int ret;
 
 	iobase = map_physmem(pdata->iobase, 0x1000, MAP_NOCACHE);
 	eth->iobase = iobase;
 
-	ret = clk_get_bulk(dev, &eth->clks);
+	ret = dev_read_u32(dev, "alt-mdio-base", &alt_mdiobase);
+	if (ret) {
+		eth->mdiobase = iobase;
+	} else {
+		eth->mdiobase = map_physmem((phys_addr_t )alt_mdiobase, 0x1000, MAP_NOCACHE);
+		if (!eth->mdiobase) {
+			printf("Warning: Unable to map alternate MDIO space\n");
+			eth->iobase = eth->mdiobase;
+		}
+	}
+
+	ret = dev_read_u32(dev, "phy-index", &phy_index);
+	if (ret) {
+		phy_index = 0;
+	} else {
+		if (phy_index >= bb_miiphy_buses_num) {
+			printf("Invalid phy-index\n");
+			goto err_mdio_alloc;
+		}
+	}
+
+	ret = clk_get_by_index(dev, 0, &eth->clk);
 	if (ret < 0)
 		goto err_mdio_alloc;
+
+#if !(defined(CONFIG_RZ_V2M))
+	ret = dev_read_phandle_with_args(dev, "phy-handle", NULL, 0, 0, &phandle_args);
+	if (!ret) {
+		gpio_request_by_name_nodev(phandle_args.node, "reset-gpios", 0,
+					   &eth->reset_gpio, GPIOD_IS_OUT);
+	}
+
+	if (!dm_gpio_is_valid(&eth->reset_gpio)) {
+		gpio_request_by_name(dev, "reset-gpios", 0, &eth->reset_gpio,
+				     GPIOD_IS_OUT);
+	}
+#endif
 
 	mdiodev = mdio_alloc();
 	if (!mdiodev) {
@@ -513,7 +620,7 @@ static int ravb_probe(struct udevice *dev)
 
 	mdiodev->read = bb_miiphy_read;
 	mdiodev->write = bb_miiphy_write;
-	bb_miiphy_buses[0].priv = eth;
+	bb_miiphy_buses[phy_index].priv = eth;
 	snprintf(mdiodev->name, sizeof(mdiodev->name), dev->name);
 
 	ret = mdio_register(mdiodev);
@@ -522,10 +629,12 @@ static int ravb_probe(struct udevice *dev)
 
 	eth->bus = miiphy_get_dev_by_name(dev->name);
 
+#if !(defined(CONFIG_RZ_V2M))
 	/* Bring up PHY */
-	ret = clk_enable_bulk(&eth->clks);
+	ret = clk_enable(&eth->clk);
 	if (ret)
 		goto err_mdio_register;
+#endif
 
 	ret = ravb_reset(dev);
 	if (ret)
@@ -538,11 +647,14 @@ static int ravb_probe(struct udevice *dev)
 	return 0;
 
 err_mdio_reset:
-	clk_release_bulk(&eth->clks);
+	clk_disable(&eth->clk);
 err_mdio_register:
 	mdio_free(mdiodev);
 err_mdio_alloc:
 	unmap_physmem(eth->iobase, MAP_NOCACHE);
+	if (eth->iobase != eth->mdiobase) {
+		unmap_physmem(eth->mdiobase, MAP_NOCACHE);
+	}
 	return ret;
 }
 
@@ -550,12 +662,15 @@ static int ravb_remove(struct udevice *dev)
 {
 	struct ravb_priv *eth = dev_get_priv(dev);
 
-	clk_release_bulk(&eth->clks);
+	clk_disable(&eth->clk);
 
 	free(eth->phydev);
 	mdio_unregister(eth->bus);
 	mdio_free(eth->bus);
 	unmap_physmem(eth->iobase, MAP_NOCACHE);
+	if (eth->iobase != eth->mdiobase) {
+		unmap_physmem(eth->mdiobase, MAP_NOCACHE);
+	}
 
 	return 0;
 }
@@ -569,7 +684,9 @@ int ravb_bb_mdio_active(struct bb_miiphy_bus *bus)
 {
 	struct ravb_priv *eth = bus->priv;
 
-	setbits_le32(eth->iobase + RAVB_REG_PIR, PIR_MMD);
+	if (eth) {
+		setbits_le32(eth->mdiobase + RAVB_REG_PIR, PIR_MMD);
+	}
 
 	return 0;
 }
@@ -578,7 +695,9 @@ int ravb_bb_mdio_tristate(struct bb_miiphy_bus *bus)
 {
 	struct ravb_priv *eth = bus->priv;
 
-	clrbits_le32(eth->iobase + RAVB_REG_PIR, PIR_MMD);
+	if (eth) {
+		clrbits_le32(eth->mdiobase + RAVB_REG_PIR, PIR_MMD);
+	}
 
 	return 0;
 }
@@ -587,10 +706,12 @@ int ravb_bb_set_mdio(struct bb_miiphy_bus *bus, int v)
 {
 	struct ravb_priv *eth = bus->priv;
 
-	if (v)
-		setbits_le32(eth->iobase + RAVB_REG_PIR, PIR_MDO);
-	else
-		clrbits_le32(eth->iobase + RAVB_REG_PIR, PIR_MDO);
+	if (eth) {
+		if (v)
+			setbits_le32(eth->mdiobase + RAVB_REG_PIR, PIR_MDO);
+		else
+			clrbits_le32(eth->mdiobase + RAVB_REG_PIR, PIR_MDO);
+	}
 
 	return 0;
 }
@@ -599,7 +720,11 @@ int ravb_bb_get_mdio(struct bb_miiphy_bus *bus, int *v)
 {
 	struct ravb_priv *eth = bus->priv;
 
-	*v = (readl(eth->iobase + RAVB_REG_PIR) & PIR_MDI) >> 3;
+	if (eth) {
+		*v = (readl(eth->mdiobase + RAVB_REG_PIR) & PIR_MDI) >> 3;
+	} else {
+		*v = 0;
+	}
 
 	return 0;
 }
@@ -608,10 +733,12 @@ int ravb_bb_set_mdc(struct bb_miiphy_bus *bus, int v)
 {
 	struct ravb_priv *eth = bus->priv;
 
-	if (v)
-		setbits_le32(eth->iobase + RAVB_REG_PIR, PIR_MDC);
-	else
-		clrbits_le32(eth->iobase + RAVB_REG_PIR, PIR_MDC);
+	if (eth) {
+		if (v)
+			setbits_le32(eth->mdiobase + RAVB_REG_PIR, PIR_MDC);
+		else
+			clrbits_le32(eth->mdiobase + RAVB_REG_PIR, PIR_MDC);
+	}
 
 	return 0;
 }
@@ -625,7 +752,7 @@ int ravb_bb_delay(struct bb_miiphy_bus *bus)
 
 struct bb_miiphy_bus bb_miiphy_buses[] = {
 	{
-		.name		= "ravb",
+		.name		= "ravb0",
 		.init		= ravb_bb_init,
 		.mdio_active	= ravb_bb_mdio_active,
 		.mdio_tristate	= ravb_bb_mdio_tristate,
@@ -633,6 +760,17 @@ struct bb_miiphy_bus bb_miiphy_buses[] = {
 		.get_mdio	= ravb_bb_get_mdio,
 		.set_mdc	= ravb_bb_set_mdc,
 		.delay		= ravb_bb_delay,
+	},
+
+	{
+		.name           = "ravb1",
+		.init           = ravb_bb_init,
+		.mdio_active    = ravb_bb_mdio_active,
+		.mdio_tristate  = ravb_bb_mdio_tristate,
+		.set_mdio       = ravb_bb_set_mdio,
+		.get_mdio       = ravb_bb_get_mdio,
+		.set_mdc        = ravb_bb_set_mdc,
+		.delay          = ravb_bb_delay,
 	},
 };
 int bb_miiphy_buses_num = ARRAY_SIZE(bb_miiphy_buses);
@@ -650,6 +788,7 @@ int ravb_of_to_plat(struct udevice *dev)
 {
 	struct eth_pdata *pdata = dev_get_plat(dev);
 	const fdt32_t *cell;
+	u32 phy_index = 0;
 
 	pdata->iobase = dev_read_addr(dev);
 
@@ -662,7 +801,15 @@ int ravb_of_to_plat(struct udevice *dev)
 	if (cell)
 		pdata->max_speed = fdt32_to_cpu(*cell);
 
-	sprintf(bb_miiphy_buses[0].name, dev->name);
+	cell = fdt_getprop(gd->fdt_blob, dev_of_offset(dev), "phy-index", NULL);
+	if (cell) {
+		phy_index = fdt32_to_cpu(*cell);
+		if (phy_index >= bb_miiphy_buses_num) {
+			return -EINVAL;
+		}
+	}	
+
+	sprintf(bb_miiphy_buses[phy_index].name, dev->name);
 
 	return 0;
 }
@@ -670,6 +817,9 @@ int ravb_of_to_plat(struct udevice *dev)
 static const struct udevice_id ravb_ids[] = {
 	{ .compatible = "renesas,etheravb-rcar-gen3" },
 	{ .compatible = "renesas,etheravb-rcar-gen4" },
+	{ .compatible = "renesas,etheravb-r9a07g044l" },
+	{ .compatible = "renesas,etheravb-r9a07g054l" },
+	{ .compatible = "renesas,etheravb-r9a07g043f" },
 	{ }
 };
 
